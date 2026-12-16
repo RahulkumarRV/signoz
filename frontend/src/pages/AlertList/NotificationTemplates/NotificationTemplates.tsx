@@ -6,7 +6,6 @@ import { Skeleton } from '@signozhq/ui/skeleton';
 import { Typography } from '@signozhq/ui/typography';
 import ErrorEmptyState from 'components/Alerts/ErrorEmptyState';
 import NoResultsEmptyState from 'components/Alerts/NoResultsEmptyState';
-import TanStackTable from 'components/TanStackTableView';
 import ROUTES from 'constants/routes';
 import { useUrlSearchState } from 'hooks/useUrlSearchState';
 import AuthZButton from 'lib/authz/components/AuthZButton/AuthZButton';
@@ -17,6 +16,7 @@ import { navigate } from 'lib/router/navigation';
 import { useTimezone } from 'providers/Timezone';
 
 import TemplatesEmptyState from './components/TemplatesEmptyState/TemplatesEmptyState';
+import TemplatesTable from './components/TemplatesTable/TemplatesTable';
 import {
 	TEMPLATE_CREATE_CHECKS,
 	TEMPLATE_LIST_CHECKS,
@@ -77,19 +77,14 @@ function NotificationTemplates(): JSX.Element {
 			);
 		}
 		return (
-			<TanStackTable<NotificationTemplate>
-				data={visibleTemplates}
+			<TemplatesTable
+				templates={visibleTemplates}
 				columns={columns}
 				isLoading={isLoading}
-				getRowKey={(row): string => row.id}
-				getItemKey={(row): string => row.id}
-				getRowTestId={(row): string => `template-row-${row.id}`}
 				onRowClick={openRow}
 				onRowClickNewTab={openRowInNewTab}
 				columnStorageKey="notification-templates-columns"
-				enableAlternatingRowColors
-				disableVirtualScroll
-				plainTextCellLineClamp={1}
+				rowTestIdPrefix="template-row"
 				testId="templates-table"
 			/>
 		);
