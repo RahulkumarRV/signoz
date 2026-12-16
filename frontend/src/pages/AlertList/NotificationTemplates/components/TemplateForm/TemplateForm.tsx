@@ -17,6 +17,7 @@ import type { NotificationTemplate } from '../../types';
 import NotificationTemplateEditor from '../NotificationTemplateEditor/NotificationTemplateEditor';
 import { MANAGED_TOOLTIP, SIGNAL_ITEMS } from './constants';
 import TemplateFormField from './TemplateFormField';
+import { useTemplateBodyVariables } from './useTemplateBodyVariables';
 import { useTemplateForm } from './useTemplateForm';
 
 import styles from './TemplateForm.module.scss';
@@ -36,6 +37,7 @@ function TemplateForm({ onDone, template }: TemplateFormProps): JSX.Element {
 	} = form;
 	const alertType = useWatch({ control, name: 'alertType' });
 	const isManaged = template?.type === 'managed';
+	const { variables, functions } = useTemplateBodyVariables(alertType);
 
 	return (
 		<form
@@ -148,7 +150,8 @@ function TemplateForm({ onDone, template }: TemplateFormProps): JSX.Element {
 							<NotificationTemplateEditor
 								value={field.value}
 								onChange={field.onChange}
-								alertType={alertType}
+								variables={variables}
+								functions={functions}
 								readOnly={isManaged}
 								placeholder="**$rule.name** is $alert.status"
 								testId="template-body"
