@@ -1,4 +1,7 @@
+import getLocalStorageKey from 'api/browser/localstorage/get';
+import setLocalStorageKey from 'api/browser/localstorage/set';
 import { RuletypesAlertTypeDTO } from 'api/generated/services/sigNoz.schemas';
+import { LOCALSTORAGE } from 'constants/localStorage';
 
 import type {
 	CreateNotificationTemplate201,
@@ -164,18 +167,40 @@ export const NOTIFICATION_TEMPLATE_SEEDS: NotificationTemplate[] = [
 /** How the in-memory backend answers until the API exists. */
 export type MockTemplateBackendState = 'loaded' | 'loading' | 'error';
 
-let templates: NotificationTemplate[] = [...NOTIFICATION_TEMPLATE_SEEDS];
+// Kept in localStorage so a template made in another tab, such as from the
+// alert form's New template, is there when that tab lists them.
+const loadTemplates = (): NotificationTemplate[] => {
+	try {
+		const saved = getLocalStorageKey(LOCALSTORAGE.NOTIFICATION_TEMPLATES_MOCK);
+		return saved
+			? (JSON.parse(saved) as NotificationTemplate[])
+			: NOTIFICATION_TEMPLATE_SEEDS;
+	} catch {
+		return NOTIFICATION_TEMPLATE_SEEDS;
+	}
+};
+
+let templates: NotificationTemplate[] = [...loadTemplates()];
 let backendState: MockTemplateBackendState = 'loaded';
+
+const saveTemplates = (next: NotificationTemplate[]): void => {
+	templates = next;
+	setLocalStorageKey(
+		LOCALSTORAGE.NOTIFICATION_TEMPLATES_MOCK,
+		JSON.stringify(next),
+	);
+};
 
 export const resetMockNotificationTemplates = (
 	next: NotificationTemplate[] = NOTIFICATION_TEMPLATE_SEEDS,
 	state: MockTemplateBackendState = 'loaded',
 ): void => {
-	templates = [...next];
+	saveTemplates([...next]);
 	backendState = state;
 };
 
 const answer = <T>(build: () => T): Promise<T> => {
+	templates = loadTemplates();
 	if (backendState === 'loading') {
 		return new Promise<T>(() => {});
 	}
@@ -229,7 +254,7 @@ export const createMockNotificationTemplate = (
 			updatedBy: author,
 			updatedAt: now,
 		};
-		templates = withDefault([created, ...templates], created);
+		saveTemplates(withDefault([created, ...templates], created));
 		return { status: 'success', data: { id: created.id } };
 	});
 
@@ -266,9 +291,11 @@ export const updateMockNotificationTemplate = (
 			updatedBy: author,
 			updatedAt: new Date().toISOString(),
 		};
-		templates = withDefault(
-			templates.map((template) => (template.id === id ? updated : template)),
-			updated,
+		saveTemplates(
+			withDefault(
+				templates.map((template) => (template.id === id ? updated : template)),
+				updated,
+			),
 		);
 		return { status: 'success', data: updated };
 	});
@@ -276,5 +303,5 @@ export const updateMockNotificationTemplate = (
 export const deleteMockNotificationTemplate = (id: string): Promise<void> =>
 	answer(() => {
 		findCustomTemplate(id);
-		templates = templates.filter((template) => template.id !== id);
+		saveTemplates(templates.filter((template) => template.id !== id));
 	});
