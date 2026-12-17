@@ -1,0 +1,20 @@
+pkg/signoz/signoz.go
+  h_9965174a56a6bb 129
+pkg/telemetrymetadata/metadata.go
+  h_9965174a56a6bb 8,14,27,72-95,102,136-145,2065-2139
+pkg/telemetrymetadata/temporality_cache.go
+  h_9965174a56a6bb 1-177
+pkg/telemetrymetadata/temporality_cache_test.go
+  h_9965174a56a6bb 1-277
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3a46bfb57c0c596089ee3ffaa2cd2dad06de8efb",
+  "prompts": {},
+  "humans": {
+    "h_9965174a56a6bb": {
+      "author": "Rahul Kumar <33459576+RahulkumarRV@users.noreply.github.com>"
+    }
+  }
+}
