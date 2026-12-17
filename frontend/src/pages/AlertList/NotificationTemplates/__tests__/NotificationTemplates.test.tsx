@@ -78,15 +78,34 @@ describe('NotificationTemplates', () => {
 		).not.toBeInTheDocument();
 	});
 
-	it('offers no Delete on a managed template', async () => {
+	it('offers View but no Edit or Delete on a managed template', async () => {
 		const user = userEvent.setup(NO_DELAY_USER_EVENT);
 		render(<NotificationTemplates />);
 
 		await user.click(await screen.findByTestId(`template-actions-${LATENCY.id}`));
 		await screen.findByTestId(`template-actions-${LATENCY.id}-open`);
 		expect(
+			screen.queryByTestId(`template-actions-${LATENCY.id}-edit`),
+		).not.toBeInTheDocument();
+		expect(
 			screen.queryByTestId(`template-actions-${LATENCY.id}-delete`),
 		).not.toBeInTheDocument();
+	});
+
+	it('opens a custom template from Edit in its actions menu', async () => {
+		const user = userEvent.setup(NO_DELAY_USER_EVENT);
+		render(<NotificationTemplates />);
+
+		await user.click(await screen.findByTestId(`template-actions-${K8S.id}`));
+		const edit = await screen.findByTestId(`template-actions-${K8S.id}-edit`);
+		await waitFor(() =>
+			expect(edit).not.toHaveAttribute('aria-disabled', 'true'),
+		);
+		await user.click(edit);
+
+		expect(getCurrentLocation().pathname).toBe(
+			`/alerts/notification-templates/edit/${K8S.id}`,
+		);
 	});
 
 	it('filters the rows by name as the user types', async () => {

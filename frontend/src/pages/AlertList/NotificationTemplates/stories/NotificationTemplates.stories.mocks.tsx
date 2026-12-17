@@ -14,6 +14,7 @@ import {
 	TEMPLATE_CREATE_CHECKS,
 	TEMPLATE_DELETE_CHECKS,
 	TEMPLATE_LIST_CHECKS,
+	TEMPLATE_UPDATE_CHECKS,
 } from '../constants';
 import {
 	NOTIFICATION_TEMPLATE_SEEDS,
@@ -61,6 +62,10 @@ export const canList = (args: NotificationTemplatesArgs): boolean =>
 /** `AuthZButton` leaves New Template enabled when the check itself fails. */
 export const canCreate = (args: NotificationTemplatesArgs): boolean =>
 	args.authzState === 'error' || grantsAll(args, ...TEMPLATE_CREATE_CHECKS);
+
+/** The Edit row stays enabled when the check itself fails. */
+export const canUpdate = (args: NotificationTemplatesArgs): boolean =>
+	args.authzState === 'error' || grantsAll(args, ...TEMPLATE_UPDATE_CHECKS);
 
 /** The Delete row stays enabled when the check itself fails. */
 export const canDelete = (args: NotificationTemplatesArgs): boolean =>
