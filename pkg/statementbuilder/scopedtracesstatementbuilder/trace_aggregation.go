@@ -395,9 +395,10 @@ func orderColumn(orderKey string, groupBy []qbtypes.GroupByKey) string {
 	return clickhousesql.Identifier(orderKey)
 }
 
-// perTraceScanOpts parametrize one windowed, mask-pruned GROUP BY trace_id scan.
+// perTraceScanOpts controls grouping and pruning within the time window.
 // All expressions are already resolved against the scan's builder.
 type perTraceScanOpts struct {
+	omitTraceID  bool
 	stepSeconds  int64 // >0 → bucket per-trace values by time (ts column)
 	groupCols    []groupColumn
 	needed       map[string]struct{} // per-trace aliases to select
@@ -411,12 +412,18 @@ func (b *scopedTraceStatementBuilder) buildPerTraceScan(sb *sqlbuilder.SelectBui
 	startBucket := start/querybuilder.NsToSeconds - querybuilder.BucketAdjustment
 	endBucket := end / querybuilder.NsToSeconds
 
-	selects := []string{"trace_id"}
+	var selects, groupBy []string
+	if !o.omitTraceID {
+		selects = append(selects, "trace_id")
+		groupBy = append(groupBy, "trace_id")
+	}
 	if o.stepSeconds > 0 {
 		selects = append(selects, fmt.Sprintf("toStartOfInterval(timestamp, INTERVAL %d SECOND) AS ts", o.stepSeconds))
+		groupBy = append(groupBy, "ts")
 	}
 	for _, gc := range o.groupCols {
 		selects = append(selects, fmt.Sprintf("toString(%s) AS %s", gc.expr, sqlbuilder.Escape(gc.alias)))
+		groupBy = append(groupBy, sqlbuilder.Escape(gc.alias))
 	}
 	for _, rc := range resolved {
 		if _, ok := o.needed[rc.alias]; !ok {
@@ -445,13 +452,6 @@ func (b *scopedTraceStatementBuilder) buildPerTraceScan(sb *sqlbuilder.SelectBui
 	}
 	sb.Where(where...)
 
-	groupBy := []string{"trace_id"}
-	if o.stepSeconds > 0 {
-		groupBy = append(groupBy, "ts")
-	}
-	for _, gc := range o.groupCols {
-		groupBy = append(groupBy, sqlbuilder.Escape(gc.alias))
-	}
 	sb.GroupBy(groupBy...)
 	if strings.TrimSpace(o.havingPred) != "" {
 		sb.Having(o.havingPred)
@@ -613,26 +613,29 @@ func (b *scopedTraceStatementBuilder) buildTraceAggregationQuery(
 		cteFragments = append(cteFragments, fmt.Sprintf("__scoped_traces AS (%s)", perTraceSQL))
 		cteArgs = append(cteArgs, perTraceArgs)
 	} else {
+		scan := ssc
 		if qualified {
 			b.selectTraces(ssc.sb, start, end, ssc.resolved, selected, ssc.maskExpr, fp, resourcePred)
 			qsql, qargs := ssc.sb.BuildWithFlavor(sqlbuilder.ClickHouse)
 			cteFragments = append(cteFragments, fmt.Sprintf("__qualified AS (%s)", qsql))
 			cteArgs = append(cteArgs, qargs)
-		}
-
-		// grouped, limited time series → rank groups on whole-window per-trace values
-		// (exact for non-composable aggregates) and prune the main scan to the top-N.
-		limitPred := ""
-		if requestType == qbtypes.RequestTypeTimeSeries && query.Limit > 0 && len(groupCols) > 0 {
-			tsc, err := b.newScanContext(ctx, orgID, start, end, keys, sqlbuilder.NewSelectBuilder(), false)
+			scan, err = b.newScanContext(ctx, orgID, start, end, keys, sqlbuilder.NewSelectBuilder(), false)
 			if err != nil {
 				return nil, err
 			}
-			totalSQL, totalArgs := b.buildPerTraceScan(tsc.sb, start, end, tsc.resolved, tsc.maskExpr, perTraceScanOpts{
-				groupCols: groupCols,
-				needed:    needed,
-				qualified: qualified,
-			})
+		}
+
+		opts := perTraceScanOpts{
+			omitTraceID: b.canMergeAcrossTraces(traceAggs),
+			groupCols:   groupCols,
+			needed:      needed,
+			qualified:   qualified,
+		}
+		// grouped, limited time series → rank groups on whole-window per-trace values
+		// (exact for non-composable aggregates) and prune the main scan to the top-N.
+		if requestType == qbtypes.RequestTypeTimeSeries && query.Limit > 0 && len(groupCols) > 0 {
+			// Both scans need the same bound trace ID predicates.
+			totalSQL, totalArgs := b.buildPerTraceScan(scan.sb.Clone(), start, end, scan.resolved, scan.maskExpr, opts)
 			cteFragments = append(cteFragments, fmt.Sprintf("__scoped_traces_total AS (%s)", totalSQL))
 			cteArgs = append(cteArgs, totalArgs)
 
@@ -644,21 +647,12 @@ func (b *scopedTraceStatementBuilder) buildTraceAggregationQuery(
 			for _, gc := range groupCols {
 				exprs = append(exprs, "toString("+gc.expr+")")
 			}
-			limitPred = fmt.Sprintf("(%s) GLOBAL IN (SELECT %s FROM __limit_cte)",
+			opts.limitPred = fmt.Sprintf("(%s) GLOBAL IN (SELECT %s FROM __limit_cte)",
 				strings.Join(exprs, ", "), strings.Join(groupNames, ", "))
 		}
 
-		msc, err := b.newScanContext(ctx, orgID, start, end, keys, sqlbuilder.NewSelectBuilder(), false)
-		if err != nil {
-			return nil, err
-		}
-		perTraceSQL, perTraceArgs := b.buildPerTraceScan(msc.sb, start, end, msc.resolved, msc.maskExpr, perTraceScanOpts{
-			stepSeconds: stepSeconds,
-			groupCols:   groupCols,
-			needed:      needed,
-			qualified:   qualified,
-			limitPred:   limitPred,
-		})
+		opts.stepSeconds = stepSeconds
+		perTraceSQL, perTraceArgs := b.buildPerTraceScan(scan.sb, start, end, scan.resolved, scan.maskExpr, opts)
 		cteFragments = append(cteFragments, fmt.Sprintf("__scoped_traces AS (%s)", perTraceSQL))
 		cteArgs = append(cteArgs, perTraceArgs)
 	}
@@ -726,8 +720,8 @@ func (b *scopedTraceStatementBuilder) buildTraceAggregationQuery(
 	finalArgs := querybuilder.PrependArgs(cteArgs, mainArgs)
 	// ClickHouse can build a Bloom filter per ID in the GLOBAL IN set. Skip
 	// that work only on two-pass aggregations, retaining index pruning for
-	// explicit trace ID filters and other columns such as resource fingerprints.
-	if qualified && !singleScan && !slices.ContainsFunc(spanKeys, isTraceIDSelector) {
+	// positive trace ID lookups and other columns such as resource fingerprints.
+	if qualified && !singleScan && !fp.traceIDLookup {
 		finalSQL += ", ignore_data_skipping_indices=?"
 		finalArgs = append(finalArgs, b.ignoredIndicesForTraceSet)
 	}
@@ -740,8 +734,22 @@ func (b *scopedTraceStatementBuilder) buildTraceAggregationQuery(
 	}, nil
 }
 
-func isTraceIDSelector(key *telemetrytypes.FieldKeySelector) bool {
-	return strings.EqualFold(key.Name, "trace_id") || strings.EqualFold(key.Name, "traceID")
+// Only a direct reduction of one column can drop the trace dimension.
+// Compare the parser's canonical expression so arithmetic and mixed queries
+// keep their per-trace rows even when they reference a mergeable column.
+func (b *scopedTraceStatementBuilder) canMergeAcrossTraces(aggs []traceAggregation) bool {
+	for _, agg := range aggs {
+		if agg.isRate || len(agg.used) != 1 {
+			return false
+		}
+		if !slices.ContainsFunc(b.scope.Columns, func(c TraceColumn) bool {
+			fn := c.Expr.merge
+			return (fn == AggSum || fn == AggMax) && agg.expr == string(fn)+"("+c.Alias+")"
+		}) {
+			return false
+		}
+	}
+	return len(aggs) > 0
 }
 
 // withTraceIDIndex adds the index to the operator's existing ignore list.

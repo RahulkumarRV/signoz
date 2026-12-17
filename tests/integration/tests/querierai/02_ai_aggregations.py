@@ -290,6 +290,65 @@ def test_ai_scalar_resource_filter_selects_traces_across_services(
     assert by_service[llm_service] == pytest.approx(200), by_service
 
 
+def test_ai_trace_id_filters_and_aggregation_grain(
+    signoz: types.SigNoz,
+    create_user_admin: None,
+    get_token: Callable[[str, str], str],
+    insert_traces: Callable[[list[Traces]], None],
+) -> None:
+    now = datetime.now(tz=UTC).replace(second=0, microsecond=0)
+    multi = ai_trace_split_services(now=now, agent_service="agent", llm_service="gateway")
+    single = ai_trace(now=now, service="agent", in_tokens=40, out_tokens=10, model="other")
+    insert_traces(multi + single)
+    token = get_token(USER_ADMIN_EMAIL, USER_ADMIN_PASSWORD)
+    start_ms, end_ms = query_window(now)
+    multi_id, single_id = multi[0].trace_id, single[0].trace_id
+
+    for condition, expected in (
+        (f"trace_id = '{multi_id}'", [200, 240, 2, 1]),
+        (f"trace_id != '{multi_id}'", [40, 50, 1, 0]),
+        (f"trace_id IN ('{multi_id}', '{single_id}')", [240, 290, 3, 1]),
+        (f"trace_id NOT IN ('{single_id}') AND name = 'POST /api/chat'", [200, 240, 2, 1]),
+    ):
+        query = BuilderQuery(
+            signal="traces",
+            query_type="builder_ai_query",
+            name="A",
+            filter_expression=condition,
+            aggregations=[Aggregation(expression=f"sum(trace.{key})") for key in ("input_tokens", "total_tokens", "llm_call_count", "tool_call_count")],
+        )
+        resp = make_query_request(signoz, token, start_ms, end_ms, [query.to_dict()], request_type=RequestType.SCALAR)
+        assert resp.status_code == HTTPStatus.OK, resp.text
+        assert get_scalar_table_data(resp.json()) == [expected], condition
+
+    # The average is over two traces (200 and 40), even alongside a sum.
+    query = BuilderQuery(
+        signal="traces",
+        query_type="builder_ai_query",
+        name="A",
+        aggregations=[Aggregation(expression="sum(trace.input_tokens)"), Aggregation(expression="avg(trace.input_tokens)"), Aggregation(expression="count(trace.trace_id)")],
+    )
+    resp = make_query_request(signoz, token, start_ms, end_ms, [query.to_dict()], request_type=RequestType.SCALAR)
+    assert resp.status_code == HTTPStatus.OK, resp.text
+    assert get_scalar_table_data(resp.json()) == [[240, 120, 2]]
+
+    # The excluded trace would win the whole-window ranking if either scan lost the ID predicate.
+    query = BuilderQuery(
+        signal="traces",
+        query_type="builder_ai_query",
+        name="A",
+        filter_expression=f"trace_id != '{multi_id}'",
+        aggregations=[Aggregation(expression="sum(trace.input_tokens)")],
+        group_by=[TelemetryFieldKey(name="gen_ai.request.model")],
+        limit=1,
+        step_interval=60,
+    )
+    resp = make_query_request(signoz, token, start_ms, end_ms, [query.to_dict()], request_type=RequestType.TIME_SERIES)
+    assert resp.status_code == HTTPStatus.OK, resp.text
+    series = get_all_series(resp.json(), "A")
+    assert {s["labels"][0]["value"]: [v["value"] for v in s["values"]] for s in series} == {"other": [40]}
+
+
 def test_ai_scalar_group_by_model(
     signoz: types.SigNoz,
     create_user_admin: None,  # pylint: disable=unused-argument

@@ -38,6 +38,7 @@ type filterExpressionVisitor struct {
 	skipResourceFilter bool
 	skipFullTextFilter bool
 	variables          map[string]qbtypes.VariableItem
+	extractConjunct    func(*telemetrytypes.LogicalField, qbtypes.FilterOperator, string) bool
 
 	keysWithWarnings map[string]bool
 
@@ -58,6 +59,9 @@ type FilterExprVisitorOpts struct {
 	SkipResourceFilter bool
 	SkipFullTextFilter bool
 	Variables          map[string]qbtypes.VariableItem
+	// ExtractConjunct may take a single-field condition out of the top-level
+	// AND. The caller must apply the predicate using the same Builder.
+	ExtractConjunct func(*telemetrytypes.LogicalField, qbtypes.FilterOperator, string) bool
 }
 
 // newFilterExpressionVisitor creates a new filterExpressionVisitor.
@@ -72,6 +76,7 @@ func newFilterExpressionVisitor(opts FilterExprVisitorOpts) *filterExpressionVis
 		skipResourceFilter: opts.SkipResourceFilter,
 		skipFullTextFilter: opts.SkipFullTextFilter,
 		variables:          opts.Variables,
+		extractConjunct:    opts.ExtractConjunct,
 		keysWithWarnings:   make(map[string]bool),
 	}
 }
@@ -243,6 +248,10 @@ func (v *filterExpressionVisitor) VisitExpression(ctx *grammar.ExpressionContext
 // VisitOrExpression handles OR expressions.
 func (v *filterExpressionVisitor) VisitOrExpression(ctx *grammar.OrExpressionContext) any {
 	andExpressions := ctx.AllAndExpression()
+	if extract := v.extractConjunct; extract != nil && len(andExpressions) > 1 {
+		v.extractConjunct = nil
+		defer func() { v.extractConjunct = extract }()
+	}
 
 	andExpressionConditions := make([]string, 0, len(andExpressions))
 	for _, expr := range andExpressions {
@@ -297,6 +306,10 @@ func (v *filterExpressionVisitor) VisitAndExpression(ctx *grammar.AndExpressionC
 
 // VisitUnaryExpression handles NOT expressions.
 func (v *filterExpressionVisitor) VisitUnaryExpression(ctx *grammar.UnaryExpressionContext) any {
+	if extract := v.extractConjunct; extract != nil && ctx.NOT() != nil {
+		v.extractConjunct = nil
+		defer func() { v.extractConjunct = extract }()
+	}
 	result := v.Visit(ctx.Primary()).(string)
 
 	// Check if this is a NOT expression
@@ -948,7 +961,11 @@ func (v *filterExpressionVisitor) buildConditions(key *telemetrytypes.TelemetryF
 		return nil, false
 	}
 	v.addWarnings(resolved.Warnings, resolved.Ambiguous)
-	return v.compile(resolved, op, value)
+	conds, ok := v.compile(resolved, op, value)
+	if v.extractConjunct != nil && len(resolved.Fields) == 1 && len(conds) == 1 && v.extractConjunct(resolved.Fields[0], op, conds[0]) {
+		return nil, true
+	}
+	return conds, ok
 }
 
 // compile turns a resolved term into its conditions, folding the storage's

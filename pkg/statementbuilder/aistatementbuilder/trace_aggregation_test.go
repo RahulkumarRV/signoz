@@ -2,6 +2,7 @@ package aistatementbuilder
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -267,8 +268,7 @@ func TestBuild_FullSQL_TimeSeries_GroupLimit(t *testing.T) {
 
 	assertSQLEqual(t, `
 WITH __scoped_traces_total AS (
-    SELECT trace_id,
-        toString(multiIf(mapContains(attributes_string, 'gen_ai.request.model'), attributes_string['gen_ai.request.model'], NULL)) AS __GROUP_BY_KEY_0_gen_ai.request.model,
+    SELECT toString(multiIf(mapContains(attributes_string, 'gen_ai.request.model'), attributes_string['gen_ai.request.model'], NULL)) AS __GROUP_BY_KEY_0_gen_ai.request.model,
         sum(multiIf(mapContains(attributes_number, 'gen_ai.usage.output_tokens'), toFloat64(attributes_number['gen_ai.usage.output_tokens']), NULL)) AS output_tokens
     FROM signoz_traces.distributed_signoz_index_v3
     WHERE timestamp >= '1747947419000000000'
@@ -276,7 +276,7 @@ WITH __scoped_traces_total AS (
       AND ts_bucket_start >= 1747945619
       AND ts_bucket_start <= 1747983448
       AND (mapContains(attributes_string, 'gen_ai.request.model') OR mapContains(attributes_string, 'gen_ai.tool.name') OR mapContains(attributes_string, 'gen_ai.agent.name'))
-    GROUP BY trace_id, __GROUP_BY_KEY_0_gen_ai.request.model
+    GROUP BY __GROUP_BY_KEY_0_gen_ai.request.model
 ),
 __limit_cte AS (
     SELECT __GROUP_BY_KEY_0_gen_ai.request.model, sum(output_tokens) AS __result_0
@@ -286,8 +286,7 @@ __limit_cte AS (
     LIMIT 3
 ),
 __scoped_traces AS (
-    SELECT trace_id,
-        toStartOfInterval(timestamp, INTERVAL 60 SECOND) AS ts,
+    SELECT toStartOfInterval(timestamp, INTERVAL 60 SECOND) AS ts,
         toString(multiIf(mapContains(attributes_string, 'gen_ai.request.model'), attributes_string['gen_ai.request.model'], NULL)) AS __GROUP_BY_KEY_0_gen_ai.request.model,
         sum(multiIf(mapContains(attributes_number, 'gen_ai.usage.output_tokens'), toFloat64(attributes_number['gen_ai.usage.output_tokens']), NULL)) AS output_tokens
     FROM signoz_traces.distributed_signoz_index_v3
@@ -297,7 +296,7 @@ __scoped_traces AS (
       AND ts_bucket_start <= 1747983448
       AND (mapContains(attributes_string, 'gen_ai.request.model') OR mapContains(attributes_string, 'gen_ai.tool.name') OR mapContains(attributes_string, 'gen_ai.agent.name'))
       AND (toString(multiIf(mapContains(attributes_string, 'gen_ai.request.model'), attributes_string['gen_ai.request.model'], NULL))) GLOBAL IN (SELECT __GROUP_BY_KEY_0_gen_ai.request.model FROM __limit_cte)
-    GROUP BY trace_id, ts, __GROUP_BY_KEY_0_gen_ai.request.model
+    GROUP BY ts, __GROUP_BY_KEY_0_gen_ai.request.model
 )
 SELECT ts, __GROUP_BY_KEY_0_gen_ai.request.model, sum(output_tokens) AS __result_0
 FROM __scoped_traces
@@ -603,7 +602,12 @@ func TestBuild_TraceAggregationIgnoredIndices(t *testing.T) {
 	}{
 		{"OtherIndicesConfigured_PreservesIgnoredIndices", "idx_name,idx_timestamp", "name = 'POST /mcp'", "idx_name,idx_timestamp,idx_trace_id"},
 		{"TraceIDIndexAlreadyIgnored_AvoidsDuplicate", "idx_name, idx_trace_id", "trace.llm_call_count >= 2", "idx_name, idx_trace_id"},
-		{"DirectTraceLookup_KeepsTraceIDIndex", "", "trace_id = '0123456789abcdef0123456789abcdef'", ""},
+		{"TraceIDExclusionWithThreshold_IgnoresIndex", "", "trace_id != 'abc' AND trace.llm_call_count > 0", "idx_trace_id"},
+		{"TraceIDNotInWithName_IgnoresIndex", "", "trace_id NOT IN ('abc', 'def') AND name = 'chat'", "idx_trace_id"},
+		{"TraceIDOrName_IgnoresIndex", "", "trace_id = 'abc' OR name = 'chat'", "idx_trace_id"},
+		{"NegatedLookup_IgnoresIndex", "", "NOT (trace_id = 'abc')", "idx_trace_id"},
+		{"TraceIDAttribute_IgnoresIndex", "", "attribute.trace_id = 'abc'", "idx_trace_id"},
+		{"TraceIDWithSpanFilter_KeepsIndex", "", "(name = 'chat' OR name = 'agent') AND trace_id = 'abc'", ""},
 		{"TraceIDFilterWithThreshold_KeepsTraceIDIndex", "", "trace_id IN ('0123456789abcdef0123456789abcdef') AND trace.llm_call_count > 0", ""},
 	}
 
@@ -627,6 +631,76 @@ func TestBuild_TraceAggregationIgnoredIndices(t *testing.T) {
 			assert.Contains(t, stmt.Query, "ignore_data_skipping_indices=?")
 			require.NotEmpty(t, stmt.Args)
 			assert.Equal(t, testCase.want, stmt.Args[len(stmt.Args)-1])
+		})
+	}
+}
+
+func TestBuild_TraceIDPredicates(t *testing.T) {
+	b := newTestBuilder(t)
+	testCases := []struct {
+		name, filter string
+	}{
+		{"Equality", "trace_id = 'abc'"},
+		{"Exclusion", "trace_id != 'abc'"},
+		{"InList", "trace_id IN ('abc', 'def')"},
+		{"NotInList", "trace_id NOT IN ('abc', 'def')"},
+		{"SpanContext", "span.trace_id = 'abc'"},
+		{"LegacyName", "traceID = 'abc'"},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			stmt, err := b.Build(context.Background(), valuer.UUID{}, testStartMs, testEndMs, qbtypes.RequestTypeTimeSeries, qbtypes.QueryBuilderQuery[qbtypes.TraceAggregation]{
+				Signal:       telemetrytypes.SignalTraces,
+				StepInterval: qbtypes.Step{Duration: time.Minute},
+				GroupBy:      []qbtypes.GroupByKey{{TelemetryFieldKey: telemetrytypes.TelemetryFieldKey{Name: "gen_ai.request.model"}}},
+				Aggregations: []qbtypes.TraceAggregation{{Expression: "sum(trace.input_tokens)"}},
+				Filter:       &qbtypes.Filter{Expression: testCase.filter},
+				Limit:        1,
+			}, nil)
+			require.NoError(t, err)
+			sql := normalizeSQL(renderSQL(t, stmt))
+			assert.NotContains(t, sql, "__qualified")
+			assert.NotContains(t, sql, "ignore_data_skipping_indices")
+			assert.Equal(t, 2, strings.Count(sql, "'abc'"), sql)
+			assert.Equal(t, 2, strings.Count(sql, "FROM signoz_traces.distributed_signoz_index_v3"))
+		})
+	}
+}
+
+func TestBuild_TraceAggregationGrouping(t *testing.T) {
+	b := newTestBuilder(t)
+	testCases := []struct {
+		name        string
+		expressions []string
+		perTrace    bool
+	}{
+		{"TokenAndCostSums", []string{"sum(trace.input_tokens)", "sum(trace.output_tokens)", "sum(trace.total_tokens)", "sum(trace.estimated_total_cost)"}, false},
+		{"CallCountsAndMaxima", []string{"sum(trace.llm_call_count)", "sum(trace.tool_call_count)", "max(trace.max_llm_duration_nano)", "max(trace.last_activity_time)"}, false},
+		{"AverageWithSum", []string{"sum(trace.input_tokens)", "avg(trace.input_tokens)"}, true},
+		{"TraceCount", []string{"count(trace.trace_id)"}, true},
+		{"DistinctTools", []string{"sum(trace.distinct_tool_count)"}, true},
+		{"DistinctSum", []string{"sum(DISTINCT trace.input_tokens)"}, true},
+		{"Rate", []string{"rate_sum(trace.input_tokens)"}, true},
+		{"MaxOfSums", []string{"max(trace.total_tokens)"}, true},
+		{"Quantile", []string{"p90(trace.output_tokens)"}, true},
+		{"Arithmetic", []string{"sum(trace.output_tokens + 1)"}, true},
+		{"Ratio", []string{"sum(trace.input_tokens) / count(trace.trace_id)"}, true},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			q := qbtypes.QueryBuilderQuery[qbtypes.TraceAggregation]{
+				Signal:       telemetrytypes.SignalTraces,
+				StepInterval: qbtypes.Step{Duration: time.Minute},
+				Filter:       &qbtypes.Filter{Expression: "trace.llm_call_count >= 2"},
+			}
+			for _, expr := range testCase.expressions {
+				q.Aggregations = append(q.Aggregations, qbtypes.TraceAggregation{Expression: expr})
+			}
+			stmt, err := b.Build(context.Background(), valuer.UUID{}, testStartMs, testEndMs, qbtypes.RequestTypeTimeSeries, q, nil)
+			require.NoError(t, err)
+			sql := normalizeSQL(renderSQL(t, stmt))
+			assert.Contains(t, sql, "GROUP BY trace_id HAVING llm_call_count >= 2")
+			assert.Equal(t, testCase.perTrace, strings.Contains(sql, "GROUP BY trace_id, ts"), sql)
 		})
 	}
 }

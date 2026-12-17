@@ -13,7 +13,40 @@ import (
 	"github.com/antlr4-go/antlr/v4"
 	sqlbuilder "github.com/huandu/go-sqlbuilder"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func TestPrepareWhereClause_ExtractConjunct(t *testing.T) {
+	testCases := []struct {
+		name, filter, remaining string
+		extracted               []string
+	}{
+		{"OnlyTerm", "a = 1", "", []string{"a_cond"}},
+		{"NestedAnd", "b = 1 AND (a = 2 AND a = 3)", "b_cond", []string{"a_cond", "a_cond"}},
+		{"OrThenAnd", "(a = 1 OR b = 2) AND a = 3", "((a_cond OR b_cond))", []string{"a_cond"}},
+		{"NestedNot", "NOT (a = 1 AND b = 2)", "NOT (((a_cond AND b_cond)))", nil},
+		{"SkippedVariable", "a IN $service AND b = 2", "b_cond", nil},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			_, opts := visitComparisonOpts(t)
+			opts.Builder = sqlbuilder.NewSelectBuilder()
+			var extracted []string
+			opts.ExtractConjunct = func(field *telemetrytypes.LogicalField, op qbtypes.FilterOperator, predicate string) bool {
+				if field.Name != "a" {
+					return false
+				}
+				assert.Equal(t, qbtypes.FilterOperatorEqual, op)
+				extracted = append(extracted, predicate)
+				return true
+			}
+			clause, err := PrepareWhereClause(testCase.filter, opts)
+			require.NoError(t, err)
+			assert.Equal(t, testCase.remaining, clause.Expr)
+			assert.Equal(t, testCase.extracted, extracted)
+		})
+	}
+}
 
 // TestPrepareWhereClause_EmptyVariableList ensures PrepareWhereClause errors when a variable has an empty list value.
 func TestPrepareWhereClause_EmptyVariableList(t *testing.T) {

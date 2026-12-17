@@ -439,6 +439,7 @@ func (b *scopedTraceStatementBuilder) resolveListOrders(order []qbtypes.OrderBy,
 type filterParts struct {
 	spanPred      string
 	hasSpanFilter bool
+	traceIDLookup bool
 	having        *traceHaving
 	warnings      []string
 	warningsURL   string
@@ -457,16 +458,10 @@ func (b *scopedTraceStatementBuilder) splitFilter(ctx context.Context, orgID val
 		}
 		havingExpr = traceExpr
 		if strings.TrimSpace(spanExpr) != "" {
-			pred, warnings, url, err := b.resolveSpanPredicate(ctx, querybuilder.NewQueryInfo(ctx, orgID, b.fl, telemetrytypes.SignalTraces, nil, start, end), spanExpr, keys, variables, sb)
+			err := b.resolveSpanPredicate(ctx, querybuilder.NewQueryInfo(ctx, orgID, b.fl, telemetrytypes.SignalTraces, nil, start, end), spanExpr, keys, variables, sb, &fp)
 			if err != nil {
 				return fp, err
 			}
-			// pred is empty when all span-level keys were resource attributes
-			// already handled by __resource_filter
-			if strings.TrimSpace(pred) != "" {
-				fp.spanPred, fp.hasSpanFilter = pred, true
-			}
-			fp.warnings, fp.warningsURL = warnings, url
 		}
 	}
 	if query.Having != nil && strings.TrimSpace(query.Having.Expression) != "" {
@@ -484,9 +479,9 @@ func (b *scopedTraceStatementBuilder) splitFilter(ctx context.Context, orgID val
 	return fp, nil
 }
 
-// resolveSpanPredicate resolves a span-level filter expression to a bare boolean
-// predicate, args bound into sb; keys must cover the expression's selectors.
-func (b *scopedTraceStatementBuilder) resolveSpanPredicate(ctx context.Context, q qbtypes.QueryInfo, expr string, keys map[string][]*telemetrytypes.TelemetryFieldKey, variables map[string]qbtypes.VariableItem, sb *sqlbuilder.SelectBuilder) (string, []string, string, error) {
+// Every span of a trace has the same intrinsic ID. Apply ID comparisons directly
+// in WHERE so they can prune the scan even when other spans satisfy the filter.
+func (b *scopedTraceStatementBuilder) resolveSpanPredicate(ctx context.Context, q qbtypes.QueryInfo, expr string, keys map[string][]*telemetrytypes.TelemetryFieldKey, variables map[string]qbtypes.VariableItem, sb *sqlbuilder.SelectBuilder, fp *filterParts) error {
 	prepared, err := querybuilder.PrepareWhereClause(expr, querybuilder.FilterExprVisitorOpts{
 		Context:   ctx,
 		Query:     q,
@@ -497,18 +492,32 @@ func (b *scopedTraceStatementBuilder) resolveSpanPredicate(ctx context.Context, 
 		// resource conditions are handled by __resource_filter
 		SkipResourceFilter: true,
 		Variables:          variables,
+		ExtractConjunct: func(field *telemetrytypes.LogicalField, op qbtypes.FilterOperator, pred string) bool {
+			if field.FieldContext != telemetrytypes.FieldContextSpan || (field.Name != tracestelemetryschema.SpanTraceIDColumn && field.Name != "traceID") {
+				return false
+			}
+			switch op {
+			case qbtypes.FilterOperatorEqual, qbtypes.FilterOperatorIn:
+				fp.traceIDLookup = true
+			case qbtypes.FilterOperatorNotEqual, qbtypes.FilterOperatorNotIn:
+				// Exclusions can still qualify a large set of IDs.
+			default:
+				return false
+			}
+			sb.Where(pred)
+			return true
+		},
 	})
 	if err != nil {
-		return "", nil, "", err
+		return err
 	}
 	// The scoped query has no scan budget to guard search() with.
 	if prepared.RequiresCostGuard {
-		return "", nil, "", errors.NewInvalidInputf(errors.CodeInvalidInput, "function `search` is not supported in trace-scoped queries").WithSuggestions("use `search` in a regular traces query")
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "function `search` is not supported in trace-scoped queries").WithSuggestions("use `search` in a regular traces query")
 	}
-	if prepared.IsEmpty() {
-		return "", nil, "", nil
-	}
-	return prepared.Expr, prepared.Warnings, prepared.WarningsDocURL, nil
+	fp.spanPred, fp.hasSpanFilter = prepared.Expr, !prepared.IsEmpty()
+	fp.warnings, fp.warningsURL = prepared.Warnings, prepared.WarningsDocURL
+	return nil
 }
 
 // buildMatchedCTE builds `matched`: one windowed GROUP BY trace_id scan fusing gate +

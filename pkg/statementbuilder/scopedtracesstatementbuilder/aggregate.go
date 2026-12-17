@@ -14,6 +14,9 @@ import (
 // keys it references so the builder can pre-fetch their metadata. Build one with the
 // constructors below; the zero value is not usable.
 type Aggregate struct {
+	// merge is the outer reduction that can combine this aggregate across
+	// traces without first grouping by trace ID. Empty requires per-trace rows.
+	merge  AggFunc
 	keys   []*telemetrytypes.TelemetryFieldKey
 	render func(ctx context.Context, q qbtypes.QueryInfo, cols *columnResolver, preds *predicateResolver) (expr string, err error)
 }
@@ -102,7 +105,7 @@ func AnyValue(key *telemetrytypes.TelemetryFieldKey, dt telemetrytypes.FieldData
 
 // CountExists renders countIf(<key> EXISTS) — counts spans carrying key.
 func CountExists(key *telemetrytypes.TelemetryFieldKey) Aggregate {
-	return Aggregate{keys: []*telemetrytypes.TelemetryFieldKey{key}, render: func(ctx context.Context, q qbtypes.QueryInfo, _ *columnResolver, preds *predicateResolver) (string, error) {
+	return Aggregate{merge: AggSum, keys: []*telemetrytypes.TelemetryFieldKey{key}, render: func(ctx context.Context, q qbtypes.QueryInfo, _ *columnResolver, preds *predicateResolver) (string, error) {
 		cond, err := preds.ExistsFor(ctx, q, key)
 		return fmt.Sprintf("countIf(%s)", cond), err
 	}}
@@ -118,7 +121,7 @@ func CondCount(key *telemetrytypes.TelemetryFieldKey, op qbtypes.FilterOperator,
 
 // Reduce renders <fn>(<value>) over a resolved numeric attribute value.
 func Reduce(fn AggFunc, valueKey *telemetrytypes.TelemetryFieldKey) Aggregate {
-	return Aggregate{keys: []*telemetrytypes.TelemetryFieldKey{valueKey}, render: func(ctx context.Context, q qbtypes.QueryInfo, cols *columnResolver, preds *predicateResolver) (string, error) {
+	return Aggregate{merge: fn, keys: []*telemetrytypes.TelemetryFieldKey{valueKey}, render: func(ctx context.Context, q qbtypes.QueryInfo, cols *columnResolver, preds *predicateResolver) (string, error) {
 		v, err := cols.ValueFor(ctx, q, valueKey, telemetrytypes.FieldDataTypeFloat64)
 		return fmt.Sprintf("%s(%s)", fn, preds.valueInScope(v)), err
 	}}
@@ -126,7 +129,7 @@ func Reduce(fn AggFunc, valueKey *telemetrytypes.TelemetryFieldKey) Aggregate {
 
 // ScopedReduce renders <fn>If(<field>, <gate mask>) over a field-mapper-resolved column.
 func ScopedReduce(fn AggFunc, key *telemetrytypes.TelemetryFieldKey) Aggregate {
-	return Aggregate{render: func(ctx context.Context, q qbtypes.QueryInfo, cols *columnResolver, preds *predicateResolver) (string, error) {
+	return Aggregate{merge: fn, render: func(ctx context.Context, q qbtypes.QueryInfo, cols *columnResolver, preds *predicateResolver) (string, error) {
 		f, err := cols.Read(ctx, q, key)
 		if err != nil {
 			return "", err
@@ -138,7 +141,7 @@ func ScopedReduce(fn AggFunc, key *telemetrytypes.TelemetryFieldKey) Aggregate {
 // ScopedToKeyColumn renders <fn>If(<field>, <scopeKey> EXISTS) — a span-index field
 // aggregated over spans carrying scopeKey (e.g. max LLM latency).
 func ScopedToKeyColumn(fn AggFunc, columnKey, scopeKey *telemetrytypes.TelemetryFieldKey) Aggregate {
-	return Aggregate{keys: []*telemetrytypes.TelemetryFieldKey{scopeKey}, render: func(ctx context.Context, q qbtypes.QueryInfo, cols *columnResolver, preds *predicateResolver) (string, error) {
+	return Aggregate{merge: fn, keys: []*telemetrytypes.TelemetryFieldKey{scopeKey}, render: func(ctx context.Context, q qbtypes.QueryInfo, cols *columnResolver, preds *predicateResolver) (string, error) {
 		col, err := cols.Read(ctx, q, columnKey)
 		if err != nil {
 			return "", err
@@ -184,7 +187,7 @@ func UniqCount(valueKey *telemetrytypes.TelemetryFieldKey, dt telemetrytypes.Fie
 // SumOfKeys renders coalesce(sum(<v1>), 0) + coalesce(sum(<v2>), 0) + …; coalesced
 // because a key absent from every span sums to NULL and NULL + n = NULL.
 func SumOfKeys(dt telemetrytypes.FieldDataType, valueKeys ...*telemetrytypes.TelemetryFieldKey) Aggregate {
-	return Aggregate{keys: valueKeys, render: func(ctx context.Context, q qbtypes.QueryInfo, cols *columnResolver, preds *predicateResolver) (string, error) {
+	return Aggregate{merge: AggSum, keys: valueKeys, render: func(ctx context.Context, q qbtypes.QueryInfo, cols *columnResolver, preds *predicateResolver) (string, error) {
 		parts := make([]string, 0, len(valueKeys))
 		for _, k := range valueKeys {
 			v, err := cols.ValueFor(ctx, q, k, dt)
